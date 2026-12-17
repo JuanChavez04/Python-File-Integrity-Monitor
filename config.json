@@ -1,0 +1,16 @@
+{
+  "monitored_directory": "./test_files",
+  "database_path": "./data/fim.db",
+  "log_path": "./logs/fim.log",
+  "hash_algorithm": "sha256",
+  "chunk_size_bytes": 65536,
+  "reconciliation_interval_seconds": 60,
+  "debounce_seconds": 1.0,
+  "exclude_patterns": [
+    "*.tmp",
+    "*.swp",
+    "~$*",
+    ".git",
+    "__pycache__"
+  ]
+}
