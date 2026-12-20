@@ -10,6 +10,7 @@ from typing import Any
 
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
+from watchdog.observers.api import BaseObserver
 
 from fim.baseline import (
     DEFAULT_EXCLUDE_PATTERNS,
@@ -393,7 +394,7 @@ class RealtimeMonitor:
         self.debounce_seconds = debounce_seconds
         self.recursive = recursive
 
-        self._observer: Observer | None = None
+        self._observer: BaseObserver | None = None
         self._handler: FIMEventHandler | None = None
 
     @property
