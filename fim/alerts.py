@@ -4,10 +4,14 @@ from collections import deque
 from collections.abc import Sequence
 from datetime import datetime, timezone
 import fnmatch
+import logging
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import threading
 import time
 from typing import Any
+
+from fim.database import DatabaseManager
 
 # Standardized severity levels matching the CHECK constraint in schema.sql
 SEVERITY_LEVELS: tuple[str, ...] = ("INFO", "LOW", "WARNING", "HIGH", "CRITICAL")
@@ -18,6 +22,35 @@ SEVERITY_RANK: dict[str, int] = {
 # Event types that represent active filesystem changes (counted toward burst detection)
 CHANGE_EVENT_TYPES: frozenset[str] = frozenset(
     {"MODIFIED", "ADDED", "DELETED", "RENAMED"}
+)
+
+# Allowed event_type values enforced by schema.sql CHECK constraint
+SCHEMA_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        "MODIFIED",
+        "ADDED",
+        "DELETED",
+        "RENAMED",
+        "BASELINE_TAMPERED",
+        "BASELINE_INITIALIZED",
+        "BASELINE_UPDATED",
+        "MONITOR_STARTED",
+        "MONITOR_STOPPED",
+        "ERROR",
+    }
+)
+
+# Map internal detector names to schema-compliant SQLite values
+EVENT_TYPE_ALIASES: dict[str, str] = {
+    "READ_ERROR": "ERROR",
+    "BASELINE_TAMPER": "BASELINE_TAMPERED",
+    "INTEGRITY_FAILURE": "BASELINE_TAMPERED",
+    "BASELINE_CREATED": "BASELINE_INITIALIZED",
+}
+
+# Active file-change event types eligible for unresolved-alert deduplication
+DEDUPLICATABLE_EVENT_TYPES: frozenset[str] = frozenset(
+    {"MODIFIED", "ADDED", "DELETED", "RENAMED", "ERROR"}
 )
 
 # High-risk code and binary extensions commonly used for payloads or persistence
@@ -165,13 +198,21 @@ class AlertClassifier:
     ) -> tuple[str, str]:
         """Apply Blue Team triage rules to determine (severity, reason)."""
         # System-level integrity failures always require immediate investigation
-        if event_type in {"BASELINE_TAMPER", "INTEGRITY_FAILURE"}:
+        if event_type in {"BASELINE_TAMPERED","BASELINE_TAMPER", "INTEGRITY_FAILURE"}:
             return "CRITICAL", "Trusted baseline integrity check failed (possible tampering)"
 
-        if event_type in {"SCAN_STARTED", "SCAN_COMPLETED", "BASELINE_CREATED"}:
+        if event_type in {
+            "BASELINE_INITIALIZED",
+            "BASELINE_UPDATED",
+            "BASELINE_CREATED",
+            "MONITOR_STARTED",
+            "MONITOR_STOPPED",
+            "SCAN_STARTED",
+            "SCAN_COMPLETED",
+        }:
             return "INFO", f"Informational lifecycle event: {event_type}"
 
-        if event_type == "READ_ERROR":
+        if event_type in {"READ_ERROR", "ERROR"}:
             return "WARNING", "File could not be hashed due to lock or permission error"
 
         is_exec = self.is_executable_file(file_path)
@@ -499,3 +540,227 @@ def format_alert_summary(alerts: Sequence[dict[str, Any]]) -> str:
         f"CRITICAL={counts['CRITICAL']} | HIGH={counts['HIGH']} | "
         f"WARNING={counts['WARNING']} | LOW={counts['LOW']} | INFO={counts['INFO']}"
     )
+
+_LOG_LEVEL_MAP: dict[str, int] = {
+    "CRITICAL": logging.CRITICAL,
+    "HIGH": logging.ERROR,
+    "WARNING": logging.WARNING,
+    "LOW": logging.INFO,
+    "INFO": logging.INFO,
+}
+
+
+def normalize_db_event_type(event_type: str) -> str:
+    """Map an internal event type to a value accepted by schema.sql."""
+    normalized = event_type.upper()
+    mapped = EVENT_TYPE_ALIASES.get(normalized, normalized)
+    if mapped not in SCHEMA_EVENT_TYPES:
+        raise ValueError(
+            f"Unsupported database event_type '{event_type}'. "
+            f"Allowed values: {sorted(SCHEMA_EVENT_TYPES)}"
+        )
+    return mapped
+
+
+def build_event_description(alert: dict[str, Any]) -> str:
+    """Construct a concise, forensic-ready description string for SQLite storage."""
+    details = alert.get("details", {})
+    source = details.get("source", "FIM")
+    parts = [f"[{source}] {alert['reason']}"]
+
+    if alert["event_type"] == "RENAMED" and alert.get("old_path"):
+        parts.append(f"(from: {alert['old_path']})")
+
+    if details.get("error"):
+        parts.append(f"(error: {details['error']})")
+
+    return " ".join(parts)
+
+
+class AlertManager:
+    """Connects AlertClassifier to SQLite security_events and a rotating audit log."""
+
+    def __init__(
+        self,
+        db: DatabaseManager,
+        classifier: AlertClassifier | None = None,
+        log_file: str | Path | None = "logs/fim_audit.log",
+        print_console: bool = True,
+        use_color: bool = True,
+        deduplicate: bool = True,
+        max_log_bytes: int = 5 * 1024 * 1024,
+        backup_count: int = 3,
+    ) -> None:
+        self.db = db
+        self.classifier = classifier or AlertClassifier()
+        self.log_file = Path(log_file) if log_file is not None else None
+        self.print_console = print_console
+        self.use_color = use_color
+        self.deduplicate = deduplicate
+
+        # Dedicated logger per instance prevents duplicate log handlers across runs
+        self._logger: logging.Logger | None = None
+        if self.log_file is not None:
+            self.log_file.parent.mkdir(parents=True, exist_ok=True)
+            self._logger = logging.getLogger(f"fim.audit.{id(self)}")
+            self._logger.setLevel(logging.INFO)
+            self._logger.propagate = False
+
+            handler = RotatingFileHandler(
+                self.log_file,
+                maxBytes=max_log_bytes,
+                backupCount=backup_count,
+                encoding="utf-8",
+            )
+            handler.setFormatter(
+                logging.Formatter("%(asctime)sZ | %(message)s", "%Y-%m-%dT%H:%M:%S")
+            )
+            # Enforce UTC timestamps in the audit log to match SQLite records
+            handler.formatter.converter = time.gmtime
+            self._logger.addHandler(handler)
+
+    def _write_audit_log(self, alert: dict[str, Any]) -> None:
+        """Append a structured single-line SIEM-friendly record to the audit log."""
+        if self._logger is None:
+            return
+
+        level = _LOG_LEVEL_MAP.get(alert["severity"], logging.INFO)
+        orig_hash = (alert.get("original_hash") or "none")[:12]
+        curr_hash = (alert.get("current_hash") or "none")[:12]
+
+        self._logger.log(
+            level,
+            "event_id=%s severity=%s event_type=%s path=%s orig_hash=%s curr_hash=%s desc=%s",
+            alert["event_id"],
+            alert["severity"],
+            alert["db_event_type"],
+            alert.get("file_path") or "<system>",
+            orig_hash,
+            curr_hash,
+            alert["description"],
+        )
+
+    def _persist_alert(
+        self,
+        alert: dict[str, Any],
+        resolved: int = 0,
+    ) -> dict[str, Any]:
+        """Deduplicate, store in SQLite security_events, log to disk, and print."""
+        db_event_type = normalize_db_event_type(alert["event_type"])
+        file_path = alert.get("file_path") or "<system>"
+        details = alert.get("details", {})
+        burst_detected = bool(details.get("burst_detected", False))
+        description = build_event_description(alert)
+
+        # Suppress duplicate unresolved file alerts (never suppress ransomware bursts)
+        should_check_dedup = (
+            self.deduplicate
+            and resolved == 0
+            and not burst_detected
+            and db_event_type in DEDUPLICATABLE_EVENT_TYPES
+        )
+        if should_check_dedup and self.db.has_unresolved_event(
+            file_path=file_path,
+            event_type=db_event_type,
+            current_hash=alert.get("current_hash"),
+        ):
+            return {
+                **alert,
+                "db_event_type": db_event_type,
+                "description": description,
+                "event_id": None,
+                "persisted": False,
+                "deduplicated": True,
+            }
+
+        event_id = self.db.log_security_event(
+            file_path=file_path,
+            event_type=db_event_type,
+            severity=alert["severity"],
+            description=description,
+            scan_id=details.get("scan_id"),
+            file_id=alert.get("file_id"),
+            original_hash=alert.get("original_hash"),
+            current_hash=alert.get("current_hash"),
+            resolved=resolved,
+        )
+
+        enriched = {
+            **alert,
+            "db_event_type": db_event_type,
+            "description": description,
+            "event_id": event_id,
+            "persisted": True,
+            "deduplicated": False,
+        }
+
+        self._write_audit_log(enriched)
+        if self.print_console:
+            print(format_alert(enriched, use_color=self.use_color))
+
+        return enriched
+
+    def handle_event(
+        self,
+        event: dict[str, Any],
+        source: str = "REALTIME",
+        track_burst: bool = True,
+    ) -> dict[str, Any]:
+        """Classify and persist a single raw event (directly plugs into RealtimeMonitor)."""
+        alert = self.classifier.classify_event(
+            event,
+            source=source,
+            track_burst=track_burst,
+        )
+        return self._persist_alert(alert, resolved=0)
+
+    def handle_scan_report(self, report: dict[str, Any]) -> list[dict[str, Any]]:
+        """Classify and persist all findings from a Phase 4 verify_integrity() report."""
+        alerts = self.classifier.classify_scan_report(report)
+        return [self._persist_alert(alert, resolved=0) for alert in alerts]
+
+    def log_lifecycle_event(
+        self,
+        event_type: str,
+        description: str,
+        target_path: str | Path = "<system>",
+        severity: str | None = None,
+        scan_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Record a lifecycle or tamper event (e.g., MONITOR_STARTED, BASELINE_TAMPERED)."""
+        db_event_type = normalize_db_event_type(event_type)
+        # Informational lifecycle events are pre-resolved so they never clutter open alerts
+        resolved = 0 if db_event_type in {"BASELINE_TAMPERED", "ERROR"} else 1
+
+        alert = self.classifier.classify_event(
+            {
+                "event_type": db_event_type,
+                "file_path": str(target_path),
+                "in_baseline": False,
+                "scan_id": scan_id,
+            },
+            source="SYSTEM",
+            track_burst=False,
+        )
+        if severity is not None:
+            alert["severity"] = severity.upper()
+        alert["reason"] = description
+        return self._persist_alert(alert, resolved=resolved)
+
+    def resolve_path(self, file_path: str | Path) -> int:
+        """Mark all unresolved alerts for a path as resolved in SQLite."""
+        return self.db.resolve_events_for_path(str(file_path))
+
+    def close(self) -> None:
+        """Flush and release audit log file handles cleanly (important on Windows)."""
+        if self._logger is not None:
+            for handler in list(self._logger.handlers):
+                handler.close()
+                self._logger.removeHandler(handler)
+            self._logger = None
+
+    def __enter__(self) -> "AlertManager":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
