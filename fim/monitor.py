@@ -107,12 +107,18 @@ class FIMEventHandler(FileSystemEventHandler):
 
         for attempt in range(1, self._hash_retries + 1):
             try:
+                metadata = collect_file_metadata(file_path)                         # <-- MOVE UP
+                # Windows fires create/truncate events at 0 bytes before writers    # <-- ADD
+                # flush content; pause briefly once to capture the real payload     # <-- ADD
+                if metadata["file_size"] == 0 and attempt == 1:                     # <-- ADD
+                    time.sleep(self._retry_delay)                                   # <-- ADD
+                    metadata = collect_file_metadata(file_path)
+
                 file_hash = calculate_file_hash(
                     file_path=file_path,
                     algorithm=algorithm,
                     chunk_size=self._chunk_size,
                 )
-                metadata = collect_file_metadata(file_path)
                 return file_hash, metadata, None
             except FileNotFoundError:
                 # File vanished (e.g., short-lived temp file) before hashing could finish
